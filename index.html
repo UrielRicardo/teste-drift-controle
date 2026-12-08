@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Teste de drift – controle</title>
+<style>
+  :root { --bg:#111418; --card:#1b1f25; --fg:#e8eaed; --mut:#9aa0a6; --ok:#34c759; --warn:#ffb020; --bad:#ff453a; --acc:#4da3ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, Segoe UI, sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width: 900px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .mut { color: var(--mut); font-size: 14px; }
+  #status { margin: 16px 0; padding: 12px 14px; background: var(--card); border-radius: 10px; font-size: 14px; }
+  .sticks { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { background: var(--card); border-radius: 12px; padding: 16px; }
+  .card h2 { font-size: 16px; margin: 0 0 10px; }
+  canvas { width: 100%; aspect-ratio: 1; display: block; background: #0c0e11; border-radius: 10px; }
+  .nums { font-variant-numeric: tabular-nums; font-family: ui-monospace, Consolas, monospace; font-size: 13px; margin-top: 10px; line-height: 1.6; }
+  .verdict { margin-top: 10px; font-weight: 600; font-size: 15px; min-height: 1.4em; }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .controls { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; align-items: center; }
+  button { background: var(--acc); color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 15px; cursor: pointer; }
+  button.sec { background: #2a2f37; }
+  button:disabled { opacity: .5; cursor: default; }
+  .bar { height: 8px; background: #2a2f37; border-radius: 4px; overflow: hidden; flex: 1; min-width: 160px; }
+  .bar > div { height: 100%; width: 0; background: var(--acc); transition: width .1s linear; }
+  .trig { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+  .trig .row { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+  details { margin-top: 20px; font-size: 14px; color: var(--mut); }
+  details li { margin: 4px 0; }
+  @media (max-width: 640px) { .sticks, .trig { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Teste de drift do controle</h1>
+  <div class="mut">Funciona com controle Xbox One por USB ou Bluetooth, no Chrome ou no Edge.</div>
+
+  <div id="status">Conecte o controle e <b>aperte qualquer botão</b> para ele aparecer.</div>
+
+  <div class="sticks">
+    <div class="card">
+      <h2>Analógico esquerdo</h2>
+      <canvas id="cL" width="400" height="400"></canvas>
+      <div class="nums" id="nL">X: –  Y: –</div>
+      <div class="verdict" id="vL"></div>
+    </div>
+    <div class="card">
+      <h2>Analógico direito</h2>
+      <canvas id="cR" width="400" height="400"></canvas>
+      <div class="nums" id="nR">X: –  Y: –</div>
+      <div class="verdict" id="vR"></div>
+    </div>
+  </div>
+
+  <div class="card trig">
+    <div class="row">LT <div class="bar"><div id="bLT"></div></div> <span class="nums" id="tLT">0.000</span></div>
+    <div class="row">RT <div class="bar"><div id="bRT"></div></div> <span class="nums" id="tRT">0.000</span></div>
+  </div>
+
+  <div class="controls">
+    <button id="btnRest" disabled>1. Medir em repouso (5 s)</button>
+    <button id="btnReturn" class="sec" disabled>2. Teste de retorno ao centro</button>
+    <div class="bar"><div id="prog"></div></div>
+  </div>
+  <div class="mut" id="hint">No teste 1, solte o controle na mesa e não toque em nada. No teste 2, gire cada analógico até o fim várias vezes e solte quando a página pedir.</div>
+
+  <details>
+    <summary>Como interpretar</summary>
+    <ul>
+      <li><span class="ok">Até 0,05</span>: normal, dentro da tolerância de fábrica.</li>
+      <li><span class="warn">0,05 a 0,15</span>: drift leve; a zona morta da maioria dos jogos esconde.</li>
+      <li><span class="bad">Acima de 0,15</span>: drift perceptível; o personagem ou a câmera se mexem sozinhos.</li>
+      <li>O ponto azul é a posição atual. O rastro mostra por onde o analógico passou nos últimos segundos. O círculo tracejado marca 0,15. O círculo pequeno no canto é um zoom do centro.</li>
+      <li>"Jitter" é quanto o valor oscila parado. Jitter alto com centro bom pode indicar potenciômetro sujo: tente álcool isopropílico.</li>
+    </ul>
+  </details>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const DZ = 0.15;
+let padIndex = null;
+const trails = { L: [], R: [] };
+let mode = null;   // null | 'rest' | 'return-spin' | 'return-settle'
+let samples = { L: [], R: [] };
+let phaseStart = 0;
+
+function classify(dev) {
+  if (dev <= 0.05) return ['ok', 'Normal'];
+  if (dev <= DZ) return ['warn', 'Drift leve'];
+  return ['bad', 'Drift'];
+}
+
+window.addEventListener('gamepadconnected', e => { padIndex = e.gamepad.index; updateStatus(); });
+window.addEventListener('gamepaddisconnected', e => { if (e.gamepad.index === padIndex) { padIndex = null; updateStatus(); } });
+
+function getPad() {
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  if (padIndex !== null && pads[padIndex]) return pads[padIndex];
+  for (const p of pads) if (p) { padIndex = p.index; updateStatus(); return p; }
+  return null;
+}
+
+function updateStatus() {
+  const p = padIndex !== null ? navigator.getGamepads()[padIndex] : null;
+  if (p) {
+    $('status').innerHTML = `Conectado: <b>${p.id}</b>`;
+    $('btnRest').disabled = $('btnReturn').disabled = !!mode;
+  } else {
+    $('status').innerHTML = 'Conecte o controle e <b>aperte qualquer botão</b> para ele aparecer.';
+    $('btnRest').disabled = $('btnReturn').disabled = true;
+  }
+}
+
+function draw(canvas, trail, x, y) {
+  const c = canvas.getContext('2d'), W = canvas.width, H = canvas.height, r = W / 2 - 16, cx = W / 2, cy = H / 2;
+  c.clearRect(0, 0, W, H);
+  c.strokeStyle = '#2a2f37'; c.lineWidth = 2;
+  c.beginPath(); c.arc(cx, cy, r, 0, Math.PI * 2); c.stroke();
+  c.beginPath(); c.moveTo(cx - r, cy); c.lineTo(cx + r, cy); c.moveTo(cx, cy - r); c.lineTo(cx, cy + r); c.stroke();
+  c.setLineDash([6, 6]); c.strokeStyle = '#ffb02088';
+  c.beginPath(); c.arc(cx, cy, r * DZ, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+  c.fillStyle = '#4da3ff33';
+  for (const [tx, ty] of trail) { c.beginPath(); c.arc(cx + tx * r, cy + ty * r, 2, 0, Math.PI * 2); c.fill(); }
+  // zoom inset: shows the region |r| <= 0.3 magnified
+  const zr = 60, zx = W - zr - 10, zy = zr + 10, s = 1 / 0.3;
+  c.fillStyle = '#000c'; c.beginPath(); c.arc(zx, zy, zr, 0, Math.PI * 2); c.fill();
+  c.strokeStyle = '#2a2f37'; c.stroke();
+  c.setLineDash([3, 3]); c.strokeStyle = '#ffb02088'; c.beginPath(); c.arc(zx, zy, zr * DZ * s, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+  c.fillStyle = '#9aa0a6'; c.font = '11px system-ui'; c.fillText('zoom do centro', zx - 36, zy + zr + 14);
+  const px = Math.max(-1, Math.min(1, x * s)), py = Math.max(-1, Math.min(1, y * s));
+  c.fillStyle = '#4da3ff'; c.beginPath(); c.arc(zx + px * zr, zy + py * zr, 4, 0, Math.PI * 2); c.fill();
+  c.beginPath(); c.arc(cx + x * r, cy + y * r, 8, 0, Math.PI * 2); c.fill();
+}
+
+function stats(arr) {
+  const n = arr.length; if (!n) return null;
+  let sx = 0, sy = 0, maxDev = 0, minX = 1, maxX = -1, minY = 1, maxY = -1;
+  for (const [x, y] of arr) {
+    sx += x; sy += y;
+    maxDev = Math.max(maxDev, Math.hypot(x, y));
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  }
+  const mx = sx / n, my = sy / n;
+  return { mx, my, center: Math.hypot(mx, my), maxDev, jitter: Math.max(maxX - minX, maxY - minY) };
+}
+
+function report(side, title, s) {
+  if (!s) return;
+  const [cls, label] = classify(s.maxDev);
+  $('v' + side).innerHTML = `<span class="${cls}">${title}: ${label}</span><div class="nums mut" style="font-weight:400">` +
+    `centro médio X ${s.mx.toFixed(3)}  Y ${s.my.toFixed(3)} (desvio ${s.center.toFixed(3)})<br>` +
+    `desvio máximo ${s.maxDev.toFixed(3)} · jitter ${s.jitter.toFixed(3)}</div>`;
+}
+
+$('btnRest').onclick = () => {
+  mode = 'rest'; samples = { L: [], R: [] }; phaseStart = performance.now();
+  $('vL').textContent = $('vR').textContent = '';
+  $('hint').textContent = 'Medindo… não toque no controle.';
+  updateStatus();
+};
+
+$('btnReturn').onclick = () => {
+  mode = 'return-spin'; samples = { L: [], R: [] }; phaseStart = performance.now();
+  $('vL').textContent = $('vR').textContent = '';
+  $('hint').textContent = 'Gire os DOIS analógicos até o fim, em círculos, por 4 segundos…';
+  updateStatus();
+};
+
+function loop(t) {
+  const p = getPad();
+  if (p) {
+    const [lx, ly, rx, ry] = p.axes;
+    $('nL').textContent = `X: ${lx.toFixed(3).padStart(6)}  Y: ${ly.toFixed(3).padStart(6)}  |r|: ${Math.hypot(lx, ly).toFixed(3)}`;
+    $('nR').textContent = `X: ${rx.toFixed(3).padStart(6)}  Y: ${ry.toFixed(3).padStart(6)}  |r|: ${Math.hypot(rx, ry).toFixed(3)}`;
+    trails.L.push([lx, ly]); trails.R.push([rx, ry]);
+    if (trails.L.length > 240) { trails.L.shift(); trails.R.shift(); }
+    draw($('cL'), trails.L, lx, ly); draw($('cR'), trails.R, rx, ry);
+
+    const lt = p.buttons[6] ? p.buttons[6].value : 0, rt = p.buttons[7] ? p.buttons[7].value : 0;
+    $('bLT').style.width = (lt * 100) + '%'; $('tLT').textContent = lt.toFixed(3);
+    $('bRT').style.width = (rt * 100) + '%'; $('tRT').textContent = rt.toFixed(3);
+
+    const el = t - phaseStart;
+    if (mode === 'rest') {
+      samples.L.push([lx, ly]); samples.R.push([rx, ry]);
+      $('prog').style.width = Math.min(100, el / 50) + '%';
+      if (el >= 5000) {
+        report('L', 'Repouso', stats(samples.L)); report('R', 'Repouso', stats(samples.R));
+        mode = null; $('prog').style.width = '0';
+        $('hint').textContent = 'Pronto. Agora faça o teste 2 para ver se o analógico volta ao centro depois de usado.';
+        updateStatus();
+      }
+    } else if (mode === 'return-spin') {
+      $('prog').style.width = Math.min(100, el / 40) + '%';
+      if (el >= 4000) {
+        mode = 'return-settle'; phaseStart = t;
+        $('hint').innerHTML = '<b>SOLTE os analógicos agora!</b>';
+      }
+    } else if (mode === 'return-settle') {
+      $('prog').style.width = Math.min(100, el / 30) + '%';
+      if (el > 1000) { samples.L.push([lx, ly]); samples.R.push([rx, ry]); } // ignora o 1º segundo enquanto a mola volta
+      if (el >= 3000) {
+        report('L', 'Retorno', stats(samples.L)); report('R', 'Retorno', stats(samples.R));
+        mode = null; $('prog').style.width = '0';
+        $('hint').textContent = 'Pronto. Se o retorno for pior que o repouso, a mola ou o potenciômetro estão gastos. Repita algumas vezes para confirmar.';
+        updateStatus();
+      }
+    }
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
